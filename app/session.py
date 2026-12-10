@@ -204,9 +204,11 @@ class Session:
                     break
         if matched:
             decision = max((r["decision"] for r in matched), key=lambda d: SEVERITY[d])
+            # Only rules whose decision won give reasons (organizers' clarification, 10 Dec);
+            # matched_rules still lists every matched rule.
             reasons = []
             for r in matched:
-                if r["reason"] not in reasons:
+                if r["decision"] == decision and r["reason"] not in reasons:
                     reasons.append(r["reason"])
             if len(reasons) > 1 and "NONE" in reasons:
                 reasons.remove("NONE")

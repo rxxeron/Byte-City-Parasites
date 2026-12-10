@@ -264,3 +264,20 @@ def test_outgoing_count_feature_includes_ten_minute_boundary():
     context = FactContext(session, current, epoch(TS))
 
     assert context.lookup("f.out_count_10m") == 1
+
+
+def test_reason_codes_come_only_from_rules_with_the_winning_decision():
+    rules = []
+    for rid, decision, reason in (("R-A", "HOLD", "DORMANT_REACTIVATION"),
+                                  ("R-B", "DECLINE", "MULE_ACTIVITY"),
+                                  ("R-C", "HOLD", "SOCIAL_ENGINEERING_SCAM"),
+                                  ("R-D", "DECLINE", "ACCOUNT_TAKEOVER")):
+        r = rule(decision)
+        r.update(id=rid, reason=reason, stop=False)
+        rules.append(r)
+    session = start_session(compiled=rules)
+    _, body = session.process(transfer(2, amount=100))
+
+    assert body["decision"] == "DECLINE"
+    assert body["reason_codes"] == ["MULE_ACTIVITY", "ACCOUNT_TAKEOVER"]
+    assert body["matched_rules"] == ["R-A", "R-B", "R-C", "R-D"]

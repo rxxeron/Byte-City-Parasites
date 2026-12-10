@@ -35,8 +35,9 @@ request ─► validate (400s, no state touched)
 Design choices where the statement leaves room:
 
 * **Several matched rules**: the final decision is the most severe matched decision
-  (`DECLINE > HOLD > APPROVE`); `reason_codes` are the matched rules' reasons in evaluation order,
-  de-duplicated, with `NONE` dropped when a real reason is present. No match → the ruleset default.
+  (`DECLINE > HOLD > APPROVE`); `reason_codes` are the reasons of the matched rules whose decision
+  won, in evaluation order, de-duplicated, with `NONE` dropped when a real reason is present;
+  `matched_rules` still lists every matched rule. No match → the ruleset default.
 * **Gap timeout**: one timer per gap, started when the first later event starts waiting; when it
   fires, every missing seq below the lowest waiting event is given up (late copies → `409 STALE_SEQ`).
 * **Duplicates** are compared on the whole payload except `received_at`.
