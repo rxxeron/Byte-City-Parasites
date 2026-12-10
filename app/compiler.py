@@ -42,11 +42,13 @@ THINKING_BUDGET = int(os.environ.get("GEMINI_THINKING_BUDGET", "512"))
 THINKING_LEVEL = os.environ.get("GEMINI_THINKING_LEVEL", "low")
 _key_turn = [0]
 _model_turn = [0]
-_or_turn = [0]
 # Backup provider: OpenRouter (OpenAI-style API). Its model ids contain "/".
-OR_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
-if OR_KEY == "none":  # the deploy script's stand-in for "no key"
-    OR_KEY = ""
+# "none" is the deploy script's stand-in for "no key".
+OR_KEYS = [k.strip() for k in (os.environ.get("OPENROUTER_API_KEYS", "") + ","
+                               + os.environ.get("OPENROUTER_API_KEY", "")).split(",")
+           if k.strip() and k.strip() != "none"]
+OR_KEYS = list(dict.fromkeys(OR_KEYS))
+_or_key_turn = [0]
 OR_MODELS = [m.strip() for m in os.environ.get(
     "OPENROUTER_MODELS", "meta/muse-ember-1.1:free,nvidia/nemotron-3.5-super-vl:free").split(",") if m.strip()]
 BACKUP_AFTER_FAILS = int(os.environ.get("COMPILE_BACKUP_AFTER_FAILS", "2"))
@@ -56,13 +58,13 @@ _dead: dict = {}
 
 
 def _pick_backup(now):
-    if not OR_KEY:
-        return None
-    for i in range(len(OR_MODELS)):
-        model = OR_MODELS[(_or_turn[0] + i) % len(OR_MODELS)]
-        if _dead.get((model, OR_KEY), 0) <= now:
-            _or_turn[0] += i + 1
-            return model, OR_KEY
+    """OpenRouter models in order of preference (the first is the fastest), keys in turn."""
+    for model in OR_MODELS:
+        keys = [k for k in OR_KEYS if _dead.get((model, k), 0) <= now]
+        if keys:
+            k = keys[_or_key_turn[0] % len(keys)]
+            _or_key_turn[0] += 1
+            return model, k
     return None
 
 
@@ -242,7 +244,7 @@ async def _call_openrouter(model, items, key):
     payload = {"model": model, "temperature": 0, "response_format": {"type": "json_object"},
                "messages": [{"role": "system", "content": SYSTEM_PROMPT},
                             {"role": "user", "content": user}]}
-    call_id = f"{model}#or"
+    call_id = f"{model}#or{OR_KEYS.index(key) + 1 if key in OR_KEYS else 0}"
     log.info("AI-IN %s %s", call_id, user)
     t0 = time.monotonic()
     resp = await _get_client().post("https://openrouter.ai/api/v1/chat/completions", json=payload,
@@ -269,7 +271,7 @@ async def _call_openrouter(model, items, key):
 
 async def _call_model(model, items, key=None):
     if "/" in model:
-        return await _call_openrouter(model, items, key or OR_KEY)
+        return await _call_openrouter(model, items, key or (OR_KEYS[0] if OR_KEYS else ""))
     key = key or _next_key()
     if not key:
         raise CompileError("GEMINI_API_KEY not set")
@@ -316,7 +318,7 @@ async def _compile_texts(texts, budget=None):
     """Hedged, retried requests for one chunk; the first valid answer wins.
     A new attempt starts every HEDGE_S seconds while one is slow, and soon after one fails
     (at once in the first FAST_PHASE_S seconds, then with backoff). Models and keys rotate."""
-    if not (API_KEY and API_KEYS) and not OR_KEY:
+    if not (API_KEY and API_KEYS) and not OR_KEYS:
         raise CompileError("no GEMINI_API_KEYS or OPENROUTER_API_KEY set")
     items = [{"key": f"r{i}", "text": t} for i, t in enumerate(texts)]
     loop = asyncio.get_running_loop()

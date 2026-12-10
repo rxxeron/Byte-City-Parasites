@@ -50,7 +50,7 @@ Design choices where the statement leaves room:
 * **Gemini quota**: rules go 4 to a call, identical texts are compiled once per process, and models and keys
   rotate. A model/key pair that answers 429 (the free tier allows 20 requests a day per model) is skipped
   until its `retryDelay` has passed.
-* **Backup provider**: with `OPENROUTER_API_KEY` set, OpenRouter's free models (`meta/muse-ember-1.1:free`, then
+* **Backup provider**: with `OPENROUTER_API_KEYS` set (comma-separated, rotated), OpenRouter's free models (`meta/muse-ember-1.1:free`, then
   `nvidia/nemotron-3.5-super-vl:free`, both 14/14 in `compile_check`) take over when every Gemini pair is out of
   quota, and get every other attempt once Gemini has failed twice in a compile. They answer in 7–60 s, so they
   mostly finish rulesets in the background.
@@ -69,7 +69,7 @@ echo GEMINI_API_KEYS=key1,key2 > .env       # never committed
 
 Environment: `GEMINI_API_KEYS` (comma-separated, rotated per call; required for rule compilation), optional `GEMINI_MODELS`
 (comma list, default `gemini-3-flash-preview,gemini-3.5-flash-lite,gemini-flash-lite-latest,gemini-3.5-flash,gemini-3.6-flash`),
-`GEMINI_THINKING_LEVEL`, `OPENROUTER_API_KEY`, `OPENROUTER_MODELS`, `COMPILE_CHUNK`, `COMPILE_HEDGE_S`, `COMPILE_TOTAL_BUDGET_S`, `REQUEST_BUDGET_S`.
+`GEMINI_THINKING_LEVEL`, `OPENROUTER_API_KEYS`, `OPENROUTER_MODELS`, `COMPILE_CHUNK`, `COMPILE_HEDGE_S`, `COMPILE_TOTAL_BUDGET_S`, `REQUEST_BUDGET_S`.
 
 ## Deploy
 
