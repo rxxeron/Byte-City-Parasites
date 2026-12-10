@@ -88,7 +88,7 @@ def test_priority_tiebreak_disabled_and_stop_flag(client: NightWatchClient) -> N
     assert_money_decision(
         r2,
         decision="DECLINE",
-        reason_codes=["DORMANT_REACTIVATION", "SOCIAL_ENGINEERING_SCAM", "MULE_ACTIVITY"],
+        reason_codes=["MULE_ACTIVITY"],  # only the winning DECLINE rule gives a reason
         matched_rules=["R-A", "R-B", "R-C"],
         actions=[],
         balance_after=50000,
