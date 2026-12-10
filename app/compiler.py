@@ -95,7 +95,9 @@ def _next_key():
     k = API_KEYS[_key_turn[0] % len(API_KEYS)]
     _key_turn[0] += 1
     return k
-CALL_TIMEOUT_S = float(os.environ.get("COMPILE_CALL_TIMEOUT_S", "6.2"))
+# A slow call is left to finish: rulesets still compiling when a request answers go on in the
+# background, and a killed call has used its quota anyway.
+CALL_TIMEOUT_S = float(os.environ.get("COMPILE_CALL_TIMEOUT_S", "15"))
 SLOW_CALL_TIMEOUT_S = float(os.environ.get("COMPILE_SLOW_CALL_TIMEOUT_S", "15"))
 # Default budget for one compile. A ruleset keeps compiling in the background after its
 # request has answered, so this is far longer than one request's 8 seconds.
@@ -331,8 +333,10 @@ async def _compile_texts(texts, budget=None):
 
     def launch():
         nonlocal n
-        # After BACKUP_AFTER_FAILS failures, every other attempt goes to the backup provider.
-        pick = _pick(prefer_backup=fails >= BACKUP_AFTER_FAILS and n % 2 == 1)
+        # A backup request while one is still running (a slow Gemini call) goes to the backup
+        # provider; so does every other retry after BACKUP_AFTER_FAILS failures.
+        hedge = bool(running)
+        pick = _pick(prefer_backup=hedge or (fails >= BACKUP_AFTER_FAILS and n % 2 == 1))
         if pick is None:
             return False
         model, key = pick
