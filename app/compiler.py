@@ -6,6 +6,7 @@ same text share one in-flight request. All uncached texts of a ruleset go in one
 import asyncio
 import json
 import re
+import time
 import logging
 import os
 
@@ -181,13 +182,24 @@ async def _call_model(model, items):
         "generationConfig": gen,
     }
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    key_no = API_KEYS.index(key) + 1 if key in API_KEYS else 0
+    call_id = f"{model}#k{key_no}"
+    log.info("AI-IN %s %s", call_id, user)
+    t0 = time.monotonic()
     resp = await _get_client().post(url, json=payload, headers={"x-goog-api-key": key})
+    ms = (time.monotonic() - t0) * 1000
     if resp.status_code != 200:
+        log.warning("AI-ERR %s ms=%.0f HTTP %d %s", call_id, ms, resp.status_code,
+                    resp.text[:300].replace("\n", " "))
         raise CompileError(f"{model} HTTP {resp.status_code}: {resp.text[:300]}")
     data = resp.json()
     parts = data["candidates"][0]["content"]["parts"]
     text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
     text = text.strip()
+    usage = data.get("usageMetadata") or {}
+    log.info("AI-OUT %s ms=%.0f tokens_in=%s tokens_out=%s raw=%s", call_id, ms,
+             usage.get("promptTokenCount"), usage.get("candidatesTokenCount"),
+             text.replace("\n", " "))
     if text.startswith("```"):
         text = text.strip("`")
         if text.startswith("json"):
@@ -303,8 +315,10 @@ async def compile_ruleset(rules_json):
         b = bodies[r.get("text", "")]
         out.append({"id": r["id"], "priority": r.get("priority", 0), **b})
     out.sort(key=lambda r: (r["priority"], r["id"]))
+    texts_by_id = {r["id"]: r.get("text", "") for r in enabled}
     for r in out:
-        log.info("RULE %s/%s %s", rules_json.get("version"), r["id"],
+        log.info("RULE %s/%s text=%s => %s", rules_json.get("version"), r["id"],
+                 json.dumps(texts_by_id.get(r["id"], ""), ensure_ascii=False),
                  json.dumps({k: r[k] for k in ("when", "decision", "reason", "freeze", "stop")},
                             ensure_ascii=False))
     return out
