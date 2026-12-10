@@ -73,7 +73,9 @@ SLOW_CALL_TIMEOUT_S = float(os.environ.get("COMPILE_SLOW_CALL_TIMEOUT_S", "15"))
 # request has answered, so this is far longer than one request's 8 seconds.
 TOTAL_BUDGET_S = float(os.environ.get("COMPILE_TOTAL_BUDGET_S", "150"))
 FAST_PHASE_S = float(os.environ.get("COMPILE_FAST_PHASE_S", "7.5"))  # retry at once inside this
-HEDGE_S = float(os.environ.get("COMPILE_HEDGE_S", "3.5"))
+# A backup request only goes out when one has been slow this long; every request counts
+# against the free-tier daily quota, even one cancelled after the other answered.
+HEDGE_S = float(os.environ.get("COMPILE_HEDGE_S", "5.0"))
 MAX_ATTEMPTS = int(os.environ.get("COMPILE_MAX_ATTEMPTS", "30"))
 MAX_RUNNING = int(os.environ.get("COMPILE_MAX_RUNNING", "3"))
 CHUNK = max(1, int(os.environ.get("COMPILE_CHUNK", "4")))
