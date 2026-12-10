@@ -46,7 +46,7 @@ Design choices where the statement leaves room:
 
 ```bash
 python -m venv .venv && .venv/Scripts/pip install -r requirements.txt pytest
-echo GEMINI_API_KEY=your-key > .env          # never committed
+echo GEMINI_API_KEYS=key1,key2 > .env       # never committed
 .venv/Scripts/uvicorn app.main:app --port 8000
 .venv/Scripts/python -m pytest -q tests                      # edge-case suite
 .venv/Scripts/python -m tests.replay path/to/Night_Watch_Night_0.json            # needs key
@@ -54,13 +54,13 @@ echo GEMINI_API_KEY=your-key > .env          # never committed
 .venv/Scripts/python -m tests.replay path/to/Night_Watch_Night_0.json https://<base-url>
 ```
 
-Environment: `GEMINI_API_KEY` (required for rule compilation), optional `GEMINI_MODELS`
-(comma list, default `gemini-2.5-flash,gemini-2.5-flash-lite`), `GEMINI_THINKING_BUDGET`.
+Environment: `GEMINI_API_KEYS` (comma-separated, rotated per call; required for rule compilation), optional `GEMINI_MODELS`
+(comma list, default `gemini-3.5-flash-lite,gemini-3.5-flash`), `GEMINI_THINKING_LEVEL`, `COMPILE_CHUNK`, `COMPILE_HEDGE_S`.
 
 ## Deploy
 
 Railway, from this repo's `Dockerfile` (`railway.json`: 1 replica, health check `/health`, no sleep).
-Set `GEMINI_API_KEY` as a service variable.
+Set `GEMINI_API_KEYS` as a service variable.
 
 ## AI coding assistants used
 
