@@ -104,14 +104,13 @@ async def main():
     got = await compiler.compile_texts(texts)
     print(f"compiled {len(texts)} texts in {time.monotonic() - t0:.2f}s")
     bad = 0
-    for t, exp in CASES:
+    for idx, (t, exp) in enumerate(CASES, 1):
         ok = same(got[t], exp)
         bad += not ok
-        print(("ok  " if ok else "BAD ") + t[:70])
-        if not ok or exp is None:
-            print("   got:", json.dumps(got[t], ensure_ascii=False))
-            if exp:
-                print("   exp:", json.dumps(exp, ensure_ascii=False))
+        print(f"{'OK  ' if ok else 'FAIL'} [{idx:02d}/{len(CASES):02d}] {t}")
+        print("      got:", json.dumps(got[t], ensure_ascii=False))
+        if not ok and exp is not None:
+            print("      exp:", json.dumps(exp, ensure_ascii=False))
     print(f"{len(CASES) - bad}/{len(CASES)} ok")
 
 

@@ -281,3 +281,18 @@ def test_reason_codes_come_only_from_rules_with_the_winning_decision():
     assert body["decision"] == "DECLINE"
     assert body["reason_codes"] == ["MULE_ACTIVITY", "ACCOUNT_TAKEOVER"]
     assert body["matched_rules"] == ["R-A", "R-B", "R-C", "R-D"]
+
+
+def test_reason_codes_drop_none_when_other_reasons_present():
+    rules = []
+    for rid, decision, reason in (("R-1", "HOLD", "NONE"),
+                                  ("R-2", "HOLD", "MULE_ACTIVITY")):
+        r = rule(decision)
+        r.update(id=rid, reason=reason, stop=False)
+        rules.append(r)
+    session = start_session(compiled=rules)
+    _, body = session.process(transfer(2, amount=100))
+
+    assert body["decision"] == "HOLD"
+    assert body["reason_codes"] == ["MULE_ACTIVITY"]
+    assert body["matched_rules"] == ["R-1", "R-2"]

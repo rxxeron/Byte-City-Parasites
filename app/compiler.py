@@ -105,7 +105,7 @@ TOTAL_BUDGET_S = float(os.environ.get("COMPILE_TOTAL_BUDGET_S", "150"))
 FAST_PHASE_S = float(os.environ.get("COMPILE_FAST_PHASE_S", "7.5"))  # retry at once inside this
 # A backup request only goes out when one has been slow this long; every request counts
 # against the free-tier daily quota, even one cancelled after the other answered.
-HEDGE_S = float(os.environ.get("COMPILE_HEDGE_S", "5.0"))
+HEDGE_S = float(os.environ.get("COMPILE_HEDGE_S", "3.5"))
 MAX_ATTEMPTS = int(os.environ.get("COMPILE_MAX_ATTEMPTS", "30"))
 MAX_RUNNING = int(os.environ.get("COMPILE_MAX_RUNNING", "3"))
 CHUNK = max(1, int(os.environ.get("COMPILE_CHUNK", "4")))
@@ -296,11 +296,16 @@ async def _call_model(model, items, key=None):
     t0 = time.monotonic()
     resp = await _get_client().post(url, json=payload, headers={"x-goog-api-key": key})
     ms = (time.monotonic() - t0) * 1000
-    if resp.status_code in (404, 429):
+    if resp.status_code in (404, 429, 503):
         m = re.search(r'"retryDelay":\s*"(\d+)', resp.text)
-        out_s = 86400 if resp.status_code == 404 else (int(m.group(1)) if m else 60)
+        if resp.status_code == 404:
+            out_s = 86400
+        elif resp.status_code == 503:
+            out_s = 15
+        else:
+            out_s = int(m.group(1)) if m else 60
         _dead[(model, key)] = time.monotonic() + max(5, out_s)
-        log.warning("QUOTA %s out for %ds", call_id, out_s)
+        log.warning("QUOTA %s out for %ds (HTTP %d)", call_id, out_s, resp.status_code)
     if resp.status_code != 200:
         log.warning("AI-ERR %s ms=%.0f HTTP %d %s", call_id, ms, resp.status_code,
                     resp.text[:300].replace("\n", " "))
@@ -333,10 +338,10 @@ async def _compile_texts(texts, budget=None):
 
     def launch():
         nonlocal n
-        # A backup request while one is still running (a slow Gemini call) goes to the backup
-        # provider; so does every other retry after BACKUP_AFTER_FAILS failures.
-        hedge = bool(running)
-        pick = _pick(prefer_backup=hedge or (fails >= BACKUP_AFTER_FAILS and n % 2 == 1))
+        # First hedge goes to another fast Gemini model; OpenRouter takes the 3rd concurrent
+        # slot (when 2 Gemini calls are already slow) or every other retry after BACKUP_AFTER_FAILS.
+        prefer_backup = (len(running) >= 2) or (fails >= BACKUP_AFTER_FAILS and n % 2 == 1)
+        pick = _pick(prefer_backup=prefer_backup)
         if pick is None:
             return False
         model, key = pick
