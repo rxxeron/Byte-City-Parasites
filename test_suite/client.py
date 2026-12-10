@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -38,6 +39,22 @@ class NightWatchClient:
     def __init__(self, base_url: str, timeout: float = 8.0) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self._trace_lock = threading.Lock()
+        self.trace: list[dict[str, Any]] = []
+
+    def clear_trace(self) -> None:
+        with self._trace_lock:
+            self.trace.clear()
+
+    def drain_trace(self) -> list[dict[str, Any]]:
+        with self._trace_lock:
+            items = list(self.trace)
+            self.trace.clear()
+            return items
+
+    def _record(self, entry: dict[str, Any]) -> None:
+        with self._trace_lock:
+            self.trace.append(entry)
 
     def health(self, timeout: float = 10.0) -> HttpResponse:
         url = f"{self.base_url}/health"
@@ -55,6 +72,16 @@ class NightWatchClient:
             parsed = json.loads(raw)
         except Exception:
             parsed = None
+        self._record({
+            "method": "GET",
+            "path": "/health",
+            "seq": None,
+            "type": "HEALTH",
+            "status": status,
+            "elapsed_ms": elapsed_ms,
+            "body": parsed,
+            "raw_text": raw,
+        })
         return HttpResponse(status=status, body=parsed, raw_text=raw, elapsed_ms=elapsed_ms)
 
     def decide(self, payload: Any, *, raw_body: bytes | None = None, timeout: float | None = None) -> HttpResponse:
@@ -79,6 +106,18 @@ class NightWatchClient:
             parsed = json.loads(raw)
         except Exception:
             parsed = None
+        ev_seq = payload.get("seq") if isinstance(payload, dict) else None
+        ev_type = payload.get("type") if isinstance(payload, dict) else ("RAW" if raw_body is not None else type(payload).__name__)
+        self._record({
+            "method": "POST",
+            "path": "/decide",
+            "seq": ev_seq,
+            "type": ev_type,
+            "status": status,
+            "elapsed_ms": elapsed_ms,
+            "body": parsed,
+            "raw_text": raw,
+        })
         return HttpResponse(status=status, body=parsed, raw_text=raw, elapsed_ms=elapsed_ms)
 
     def send_wave(
