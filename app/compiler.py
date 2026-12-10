@@ -303,6 +303,10 @@ async def compile_ruleset(rules_json):
         b = bodies[r.get("text", "")]
         out.append({"id": r["id"], "priority": r.get("priority", 0), **b})
     out.sort(key=lambda r: (r["priority"], r["id"]))
+    for r in out:
+        log.info("RULE %s/%s %s", rules_json.get("version"), r["id"],
+                 json.dumps({k: r[k] for k in ("when", "decision", "reason", "freeze", "stop")},
+                            ensure_ascii=False))
     return out
 
 

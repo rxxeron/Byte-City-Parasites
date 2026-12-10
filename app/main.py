@@ -46,16 +46,30 @@ def _sweep():
 
 @app.post("/decide")
 async def decide(request: Request):
+    t0 = time.monotonic()
     raw = await request.body()
     try:
         ev = json.loads(raw)
     except Exception:
-        return _err("MALFORMED_JSON")
+        ev = None
     if not isinstance(ev, dict):
+        log.info("REQ malformed status=400 error=MALFORMED_JSON")
         return _err("MALFORMED_JSON")
     # Run detached from the request so a client disconnect never leaves a night half-done.
     task = asyncio.ensure_future(handle(ev))
     status, body = await asyncio.shield(task)
+    ms = (time.monotonic() - t0) * 1000
+    if status == 200:
+        what = (f"decision={body.get('decision')} reasons={','.join(body.get('reason_codes') or [])} "
+                f"rules={','.join(body.get('matched_rules') or [])}")
+        if body.get("balance_after") is not None:
+            what += f" bal={body['balance_after']}"
+        if body.get("actions"):
+            what += " FREEZE"
+    else:
+        what = f"error={body.get('error')}"
+    log.info("REQ sid=%s seq=%s type=%s status=%d %s ms=%.0f",
+             ev.get("session_id"), ev.get("seq"), ev.get("type"), status, what, ms)
     return JSONResponse(status_code=status, content=body)
 
 
