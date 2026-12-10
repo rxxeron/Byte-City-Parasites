@@ -59,8 +59,16 @@ Environment: `GEMINI_API_KEYS` (comma-separated, rotated per call; required for 
 
 ## Deploy
 
-Railway, from this repo's `Dockerfile` (`railway.json`: 1 replica, health check `/health`, no sleep).
-Set `GEMINI_API_KEYS` as a service variable.
+Live: **https://night-watch.orangepebble-b6c687be.southeastasia.azurecontainerapps.io**
+
+Azure Container Apps (Southeast Asia), free-tier sized: 0.25 vCPU, 0.5 GiB, exactly one replica that
+never scales to zero. `bash deploy/azure.sh` packs the committed `app/` at HEAD into a secret and runs it
+on the public `python:3.13-slim` image, so the live service is pinned to one commit. `GEMINI_API_KEYS`
+is stored as a Container Apps secret.
+
+Logs: `bash deploy/logs.sh` (live), `bash deploy/logs.sh history 2h`, `bash deploy/logs.sh errors 24h`.
+Each request logs one `REQ` line; each Gemini call logs `AI-IN` / `AI-OUT` / `AI-ERR`; each compiled rule
+logs `RULE` with its English text and its translation.
 
 ## AI coding assistants used
 
