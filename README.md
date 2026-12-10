@@ -1,0 +1,71 @@
+# Night Watch — Byte City Bank's real-time rule engine
+
+Team **Byte City Parasites** · RUET CSE Fest 2K27 AI Hackathon · Mission 01
+
+An HTTP service that receives every event of many simulated banking nights, puts each night back in
+order, keeps the bank's ledger, compiles the risk desk's spoken English rules into exact rules, and
+answers every event synchronously.
+
+| Endpoint | |
+|---|---|
+| `GET /health` | `{"status":"ok"}` |
+| `POST /decide` | one event in, one decision out (Problem Statement §7–§8) |
+
+## How it works
+
+```
+request ─► validate (400s, no state touched)
+        ─► session lookup (UNKNOWN_SESSION / UNKNOWN_ACCOUNT)
+        ─► duplicate? → replay stored answer, or 409 PAYLOAD_MISMATCH
+        ─► already passed? → 409 STALE_SEQ
+        ─► wait for its turn (per-night asyncio.Condition; give up missing seqs after gap_timeout_ms)
+        ─► pipeline: money-in → frozen → funds → rules → hold capacity → freeze → apply & store
+```
+
+| Module | Role |
+|---|---|
+| `app/main.py` | FastAPI app, per-night ordering, gap timeout, idempotency |
+| `app/validator.py` | Strict request validation (`MISSING_FIELD`, `INVALID_FIELD`, …) |
+| `app/session.py` | Night state: balances, holds, hourly hold capacity, freezes, verdicts, decision pipeline |
+| `app/facts.py` | Built-in facts and every history feature of the keyword table |
+| `app/keywords.py` | The keyword table as data (feature = kind, event types, key, window, current-counts) |
+| `app/engine.py` | Condition evaluator: strict JSON types, missing → false, NFC + lower-case `contains_any` |
+| `app/compiler.py`, `app/prompt.py` | English rule text → compiled rule via Gemini (JSON mode, temperature 0), cached per text, shared in-flight calls, retry + fallback model, strict schema check |
+
+Design choices where the statement leaves room:
+
+* **Several matched rules**: the final decision is the most severe matched decision
+  (`DECLINE > HOLD > APPROVE`); `reason_codes` are the matched rules' reasons in evaluation order,
+  de-duplicated, with `NONE` dropped when a real reason is present. No match → the ruleset default.
+* **Gap timeout**: one timer per gap, started when the first later event starts waiting; when it
+  fires, every missing seq below the lowest waiting event is given up (late copies → `409 STALE_SEQ`).
+* **Duplicates** are compared on the whole payload except `received_at`.
+* State is in memory, so the service runs as **one process with one worker** on an always-on host.
+
+## Run locally
+
+```bash
+python -m venv .venv && .venv/Scripts/pip install -r requirements.txt pytest
+echo GEMINI_API_KEY=your-key > .env          # never committed
+.venv/Scripts/uvicorn app.main:app --port 8000
+.venv/Scripts/python -m pytest -q tests                      # edge-case suite
+.venv/Scripts/python -m tests.replay path/to/Night_Watch_Night_0.json            # needs key
+.venv/Scripts/python -m tests.replay path/to/Night_Watch_Night_0.json --seed     # no key
+.venv/Scripts/python -m tests.replay path/to/Night_Watch_Night_0.json https://<base-url>
+```
+
+Environment: `GEMINI_API_KEY` (required for rule compilation), optional `GEMINI_MODELS`
+(comma list, default `gemini-2.5-flash,gemini-2.5-flash-lite`), `GEMINI_THINKING_BUDGET`.
+
+## Deploy
+
+Railway, from this repo's `Dockerfile` (`railway.json`: 1 replica, health check `/health`, no sleep).
+Set `GEMINI_API_KEY` as a service variable.
+
+## AI coding assistants used
+
+* **Claude Code** (Anthropic, Claude Opus) — implementation, tests, review of the plan against the spec.
+* **Antigravity** (Google) — initial implementation plan.
+* **Gemini API** (Google) — used at runtime to translate the desk's English rules into the rule language.
+
+Every member has read and can explain the code.
