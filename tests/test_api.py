@@ -236,6 +236,7 @@ def test_card_testing_features(client):
 def test_compile_failure_422(client, monkeypatch):
     import app.compiler as comp
     monkeypatch.setattr(comp, "API_KEY", "")
+    monkeypatch.setattr(comp, "OR_KEY", "")
 
     async def go():
         async with client:
@@ -253,6 +254,7 @@ def _slow_model(monkeypatch, delays):
     import app.compiler as comp
     monkeypatch.setattr(comp, "API_KEY", "x")
     monkeypatch.setattr(comp, "API_KEYS", ["x"])
+    monkeypatch.setattr(comp, "OR_KEY", "")
     monkeypatch.setattr(comp, "CHUNK", 1)
 
     async def fake(model, items, key=None):
@@ -305,6 +307,7 @@ def test_out_of_quota_pairs_are_skipped_and_all_out_fails_fast(client, monkeypat
     monkeypatch.setattr(comp, "API_KEY", "x")
     monkeypatch.setattr(comp, "API_KEYS", ["k1", "k2"])
     monkeypatch.setattr(comp, "MODELS", ["m1", "m2"])
+    monkeypatch.setattr(comp, "OR_KEY", "")
     monkeypatch.setattr(comp, "_dead", {("m1", "k1"): time.monotonic() + 999, ("m1", "k2"): time.monotonic() + 999})
     assert {comp._pick()[0] for _ in range(4)} == {"m2"}
     comp._dead.update({("m2", "k1"): time.monotonic() + 999, ("m2", "k2"): time.monotonic() + 999})
@@ -317,3 +320,20 @@ def test_out_of_quota_pairs_are_skipped_and_all_out_fails_fast(client, monkeypat
             assert await n.start() == (422, {"error": "COMPILATION_FAILED"})
             assert time.monotonic() - t0 < 1.0
     run(go())
+
+
+def test_backup_provider_takes_over_when_gemini_is_out(monkeypatch):
+    import app.compiler as comp
+    monkeypatch.setattr(comp, "API_KEY", "x")
+    monkeypatch.setattr(comp, "API_KEYS", ["k1"])
+    monkeypatch.setattr(comp, "MODELS", ["m1"])
+    monkeypatch.setattr(comp, "OR_KEY", "or-key")
+    monkeypatch.setattr(comp, "OR_MODELS", ["a/b:free", "c/d:free"])
+    monkeypatch.setattr(comp, "_dead", {})
+    assert comp._pick() == ("m1", "k1")                      # Gemini first
+    assert comp._pick(prefer_backup=True)[0] in ("a/b:free", "c/d:free")
+    comp._dead[("m1", "k1")] = time.monotonic() + 999
+    assert comp._pick()[1] == "or-key"                       # Gemini out: backup
+    comp._dead.update({("a/b:free", "or-key"): time.monotonic() + 999,
+                       ("c/d:free", "or-key"): time.monotonic() + 999})
+    assert comp._pick() is None

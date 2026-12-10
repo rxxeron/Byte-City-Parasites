@@ -22,6 +22,11 @@ if [ -z "${GEMINI_API_KEYS:-}" ] && [ -f .env ]; then
   GEMINI_API_KEYS=$(grep -E '^GEMINI_API_KEYS=' .env | head -1 | cut -d= -f2-)
 fi
 [ -n "${GEMINI_API_KEYS:-}" ] || { echo "GEMINI_API_KEYS missing"; exit 1; }
+# Backup provider (optional). An Azure secret cannot be empty, so "none" stands for no key.
+if [ -z "${OPENROUTER_API_KEY:-}" ] && [ -f .env ]; then
+  OPENROUTER_API_KEY=$(grep -E '^OPENROUTER_API_KEY=' .env | head -1 | cut -d= -f2-)
+fi
+OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-none}
 
 if [ -n "$(git status --porcelain -- app requirements.txt)" ]; then
   echo "app/ or requirements.txt has uncommitted changes; commit first"; exit 1
@@ -69,6 +74,8 @@ properties:
         value: "$BUNDLE"
       - name: gemini-keys
         value: "$GEMINI_API_KEYS"
+      - name: openrouter-key
+        value: "$OPENROUTER_API_KEY"
   template:
     revisionSuffix: c$SHA-$(date +%H%M%S)
     containers:
@@ -82,6 +89,8 @@ properties:
             secretRef: app-bundle
           - name: GEMINI_API_KEYS
             secretRef: gemini-keys
+          - name: OPENROUTER_API_KEY
+            secretRef: openrouter-key
           - name: APP_COMMIT
             value: "$SHA"
           - name: PYTHONUNBUFFERED
