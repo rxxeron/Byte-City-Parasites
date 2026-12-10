@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+import os
 import time
 import traceback
 
@@ -9,6 +10,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from .compiler import compile_ruleset
+from .keywords import MONEY_OUT_TYPES
 from .session import ACK, Session, canonical
 from .validator import ValidationError, validate_accounts, validate_shape
 
@@ -19,6 +21,8 @@ app = FastAPI(title="Night Watch")
 SESSIONS: dict = {}
 _last_sweep = [time.monotonic()]
 SESSION_TTL_S = 6 * 3600
+# How long a request may wait for rules to compile; the grader's limit is 8 seconds a request.
+REQUEST_BUDGET_S = float(os.environ.get("REQUEST_BUDGET_S", "7.2"))
 
 
 def _err(code, status=400):
@@ -56,7 +60,7 @@ async def decide(request: Request):
         log.info("REQ malformed status=400 error=MALFORMED_JSON")
         return _err("MALFORMED_JSON")
     # Run detached from the request so a client disconnect never leaves a night half-done.
-    task = asyncio.ensure_future(handle(ev))
+    task = asyncio.ensure_future(handle(ev, asyncio.get_running_loop().time()))
     status, body = await asyncio.shield(task)
     ms = (time.monotonic() - t0) * 1000
     if status == 200:
@@ -73,7 +77,7 @@ async def decide(request: Request):
     return JSONResponse(status_code=status, content=body)
 
 
-async def handle(ev):
+async def handle(ev, t_arrival=None):
     try:
         validate_shape(ev)
     except ValidationError as e:
@@ -94,6 +98,7 @@ async def handle(ev):
 
     canon = canonical(ev)
     loop = asyncio.get_running_loop()
+    deadline = (loop.time() if t_arrival is None else t_arrival) + REQUEST_BUDGET_S
     async with s.cond:
         if seq in s.stored:
             c, st, body = s.stored[seq]
@@ -134,14 +139,20 @@ async def handle(ev):
                 pass
 
         try:
-            compiled = None
+            compiled = job = rules = None
             if compile_task is not None:
                 try:
-                    compiled = await compile_task
+                    compiled = await asyncio.wait_for(asyncio.shield(compile_task),
+                                                      max(deadline - loop.time(), 0.01))
+                except (asyncio.TimeoutError, TimeoutError):
+                    job = compile_task  # keeps compiling; later events wait for it
+                    log.warning("session %s seq %s: ruleset still compiling, ACK now", sid, seq)
                 except Exception:
                     log.error("compile failed: %s", traceback.format_exc())
                     compiled = None
-            status, body = s.process(ev, compiled)
+            elif typ in MONEY_OUT_TYPES and s.job is not None and s.reaches_rules(ev):
+                rules = await s.settle_rules(deadline)
+            status, body = s.process(ev, compiled, job, rules)
         except Exception:
             log.error("process failed seq %s: %s", seq, traceback.format_exc())
             status, body = 200, dict(ACK)

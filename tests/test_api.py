@@ -246,3 +246,74 @@ def test_compile_failure_422(client, monkeypatch):
             _, b = await n.post(n.transfer(2, 1, 100))
             assert b["decision"] == "APPROVE" and b["matched_rules"] == [] and b["facts"] == {}
     run(go())
+
+
+def _slow_model(monkeypatch, delays):
+    """Fake Gemini: each text compiles to 'hold transfers of 20000 or more' after delays[text] seconds."""
+    import app.compiler as comp
+    monkeypatch.setattr(comp, "API_KEY", "x")
+    monkeypatch.setattr(comp, "API_KEYS", ["x"])
+    monkeypatch.setattr(comp, "CHUNK", 1)
+
+    async def fake(model, items, key=None):
+        await asyncio.sleep(max(delays.get(it["text"], 0) for it in items))
+        body = {"when": {"fact": "event.amount", "op": "gte", "value": 20000},
+                "then": {"decision": "HOLD", "reason": "ACCOUNT_TAKEOVER"}, "stop": False}
+        return {it["text"]: comp._normalize(body) for it in items}
+    monkeypatch.setattr(comp, "_call_model", fake)
+
+
+def test_slow_compile_acks_and_later_events_wait(client, monkeypatch):
+    import app.main as main
+    monkeypatch.setattr(main, "REQUEST_BUDGET_S", 0.5)
+    slow = "TEST: slow rule " + uuid.uuid4().hex
+    _slow_model(monkeypatch, {slow: 0.8})
+
+    async def go():
+        async with client:
+            n = Night(client, rules=[slow])
+            t0 = time.monotonic()
+            assert await n.start() == (200, {"decision": "ACK", "reason_codes": ["NONE"],
+                                             "matched_rules": [], "actions": []})
+            assert time.monotonic() - t0 < 0.75
+            _, b = await n.post(n.transfer(2, 1, 20000))  # waits for the compile inside its budget
+            assert (b["decision"], b["matched_rules"]) == ("HOLD", ["R0"])
+    run(go())
+
+
+def test_slow_compile_uses_rules_compiled_so_far(client, monkeypatch):
+    import app.main as main
+    monkeypatch.setattr(main, "REQUEST_BUDGET_S", 0.4)
+    slow = "TEST: very slow rule " + uuid.uuid4().hex
+    _slow_model(monkeypatch, {slow: 2.0})
+
+    async def go():
+        async with client:
+            n = Night(client, rules=[RULE_HOLD_BIG, slow])
+            st, b = await n.start()
+            assert st == 200 and b["decision"] == "ACK"
+            _, b = await n.post(n.transfer(2, 1, 20000))  # slow rule not ready: R0 only
+            assert (b["decision"], b["matched_rules"]) == ("HOLD", ["R0"])
+            await asyncio.sleep(2.0)
+            _, b = await n.post(n.transfer(3, 2, 20000))  # now both
+            assert (b["decision"], b["matched_rules"]) == ("HOLD", ["R0", "R1"])
+    run(go())
+
+
+def test_out_of_quota_pairs_are_skipped_and_all_out_fails_fast(client, monkeypatch):
+    import app.compiler as comp
+    monkeypatch.setattr(comp, "API_KEY", "x")
+    monkeypatch.setattr(comp, "API_KEYS", ["k1", "k2"])
+    monkeypatch.setattr(comp, "MODELS", ["m1", "m2"])
+    monkeypatch.setattr(comp, "_dead", {("m1", "k1"): time.monotonic() + 999, ("m1", "k2"): time.monotonic() + 999})
+    assert {comp._pick()[0] for _ in range(4)} == {"m2"}
+    comp._dead.update({("m2", "k1"): time.monotonic() + 999, ("m2", "k2"): time.monotonic() + 999})
+    assert comp._pick() is None
+
+    async def go():
+        async with client:
+            n = Night(client, rules=["TEST: no quota anywhere " + uuid.uuid4().hex])
+            t0 = time.monotonic()
+            assert await n.start() == (422, {"error": "COMPILATION_FAILED"})
+            assert time.monotonic() - t0 < 1.0
+    run(go())

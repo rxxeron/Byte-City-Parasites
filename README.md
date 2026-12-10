@@ -30,7 +30,7 @@ request ─► validate (400s, no state touched)
 | `app/facts.py` | Built-in facts and every history feature of the keyword table |
 | `app/keywords.py` | The keyword table as data (feature = kind, event types, key, window, current-counts) |
 | `app/engine.py` | Condition evaluator: strict JSON types, missing → false, NFC + lower-case `contains_any` |
-| `app/compiler.py`, `app/prompt.py` | English rule text → compiled rule via Gemini (JSON mode, temperature 0), cached per text, shared in-flight calls, retry + fallback model, strict schema check |
+| `app/compiler.py`, `app/prompt.py` | English rule text → compiled rule via Gemini (JSON mode, temperature 0), cached per text, shared in-flight calls, hedged retries over 5 models, quota-aware key rotation, background completion, strict schema check |
 
 Design choices where the statement leaves room:
 
@@ -41,6 +41,15 @@ Design choices where the statement leaves room:
   fires, every missing seq below the lowest waiting event is given up (late copies → `409 STALE_SEQ`).
 * **Duplicates** are compared on the whole payload except `received_at`.
 * State is in memory, so the service runs as **one process with one worker** on an always-on host.
+* **Slow compiles never cost the ruleset.** A `SESSION_START` / `RULES_UPDATE` waits up to 7.2 s of its
+  8-second limit for Gemini. If the rules are still compiling then, it answers the ACK and compiling goes on
+  in the background (retries with backoff, up to 150 s). The next event that reaches the rule engine waits,
+  inside its own 8 seconds, for the rules; if they are still not ready it uses the rules compiled so far.
+  `422 COMPILATION_FAILED` is answered only when the ruleset fails for good inside the request
+  (no key, or every model out of quota).
+* **Gemini quota**: rules go 4 to a call, identical texts are compiled once per process, and models and keys
+  rotate. A model/key pair that answers 429 (the free tier allows 20 requests a day per model) is skipped
+  until its `retryDelay` has passed.
 
 ## Run locally
 
@@ -55,7 +64,8 @@ echo GEMINI_API_KEYS=key1,key2 > .env       # never committed
 ```
 
 Environment: `GEMINI_API_KEYS` (comma-separated, rotated per call; required for rule compilation), optional `GEMINI_MODELS`
-(comma list, default `gemini-3.5-flash-lite,gemini-3.5-flash`), `GEMINI_THINKING_LEVEL`, `COMPILE_CHUNK`, `COMPILE_HEDGE_S`.
+(comma list, default `gemini-3-flash-preview,gemini-3.5-flash-lite,gemini-flash-lite-latest,gemini-3.5-flash,gemini-3.6-flash`),
+`GEMINI_THINKING_LEVEL`, `COMPILE_CHUNK`, `COMPILE_HEDGE_S`, `COMPILE_TOTAL_BUDGET_S`, `REQUEST_BUDGET_S`.
 
 ## Deploy
 

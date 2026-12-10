@@ -6,6 +6,27 @@ import time
 from app import compiler
 
 CASES = [
+    ("If both it is not the case that either (both it is not the case that the transfer was sent by RTGS and the "
+     "amount is less than 10000 Taka) or the customer is a student, and it is a transfer to a payee this customer "
+     "has never paid before, then decline it as mule activity, and don't check any further rules.",
+     {"when": {"all": [{"not": {"any": [{"all": [{"not": {"fact": "event.rail", "op": "eq", "value": "RTGS"}},
+                                                  {"fact": "event.amount", "op": "lt", "value": 10000}]},
+                                         {"fact": "event.customer.segment", "op": "eq", "value": "STUDENT"}]}},
+                       {"fact": "counterparty.is_new", "op": "eq", "value": True}]},
+      "decision": "DECLINE", "reason": "MULE_ACTIVITY", "freeze": False, "stop": True}),
+    ("Hold it for the analysts as mule activity and keep checking the rest when it is not the case that both the "
+     "amount is less than 5000 Taka and the transfer was sent by NPSB.",
+     {"when": {"not": {"all": [{"fact": "event.amount", "op": "lt", "value": 5000},
+                               {"fact": "event.rail", "op": "eq", "value": "NPSB"}]}},
+      "decision": "HOLD", "reason": "MULE_ACTIVITY", "freeze": False, "stop": False}),
+    ("If either both the amount is 20000 Taka or more and it is not the case that either the customer is a student "
+     "or the customer's age band is 60 or more, or the customer failed to log in 2 or more times in the 30 minutes "
+     "before this event, decline it as an account takeover, freeze the account, and keep checking the rest.",
+     {"when": {"any": [{"all": [{"fact": "event.amount", "op": "gte", "value": 20000},
+                                {"not": {"any": [{"fact": "event.customer.segment", "op": "eq", "value": "STUDENT"},
+                                                 {"fact": "event.customer.age_band", "op": "eq", "value": "60+"}]}}]},
+                       {"fact": "f.failed_logins_30m", "op": "gte", "value": 2}]},
+      "decision": "DECLINE", "reason": "ACCOUNT_TAKEOVER", "freeze": True, "stop": False}),
     ("Decline it as card testing when the same card already made 3 or more card payments of 100 Taka or less in "
      "the 10 minutes before this one, and the card is used online. Keep checking the rest.",
      {"when": {"all": [{"fact": "f.small_card_10m", "op": "gte", "value": 3},
