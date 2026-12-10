@@ -42,23 +42,51 @@ THINKING_BUDGET = int(os.environ.get("GEMINI_THINKING_BUDGET", "512"))
 THINKING_LEVEL = os.environ.get("GEMINI_THINKING_LEVEL", "low")
 _key_turn = [0]
 _model_turn = [0]
+# Backup provider: OpenRouter (OpenAI-style API). Its model ids contain "/".
+# "none" is the deploy script's stand-in for "no key".
+OR_KEYS = [k.strip() for k in (os.environ.get("OPENROUTER_API_KEYS", "") + ","
+                               + os.environ.get("OPENROUTER_API_KEY", "")).split(",")
+           if k.strip() and k.strip() != "none"]
+OR_KEYS = list(dict.fromkeys(OR_KEYS))
+_or_key_turn = [0]
+OR_MODELS = [m.strip() for m in os.environ.get(
+    "OPENROUTER_MODELS", "meta/muse-ember-1.1:free,nvidia/nemotron-3.5-super-vl:free").split(",") if m.strip()]
+BACKUP_AFTER_FAILS = int(os.environ.get("COMPILE_BACKUP_AFTER_FAILS", "2"))
+OR_CALL_TIMEOUT_S = float(os.environ.get("OPENROUTER_CALL_TIMEOUT_S", "75"))  # free models answer in 7-60 s
 # (model, key) -> time.monotonic() until which it is out of quota (free tier: requests per day)
 _dead: dict = {}
 
 
-def _pick():
-    """Next (model, key) for an attempt: models in turn, skipping pairs that are out of quota.
-    None if every pair is out."""
+def _pick_backup(now):
+    """OpenRouter models in order of preference (the first is the fastest), keys in turn."""
+    for model in OR_MODELS:
+        keys = [k for k in OR_KEYS if _dead.get((model, k), 0) <= now]
+        if keys:
+            k = keys[_or_key_turn[0] % len(keys)]
+            _or_key_turn[0] += 1
+            return model, k
+    return None
+
+
+def _pick(prefer_backup=False):
+    """Next (model, key) for an attempt: Gemini models in turn, skipping pairs that are out of
+    quota; the OpenRouter backup when every Gemini pair is out, or first when prefer_backup.
+    None if nothing is left."""
     now = time.monotonic()
+    if prefer_backup:
+        b = _pick_backup(now)
+        if b:
+            return b
+    gem_keys = API_KEYS if API_KEY else []
     for i in range(len(MODELS)):
         model = MODELS[(_model_turn[0] + i) % len(MODELS)]
-        keys = [k for k in API_KEYS if _dead.get((model, k), 0) <= now]
+        keys = [k for k in gem_keys if _dead.get((model, k), 0) <= now]
         if keys:
             _model_turn[0] += i + 1
             k = keys[_key_turn[0] % len(keys)]
             _key_turn[0] += 1
             return model, k
-    return None
+    return _pick_backup(now)
 
 
 def _next_key():
@@ -88,7 +116,7 @@ _client: httpx.AsyncClient | None = None
 def _get_client():
     global _client
     if _client is None:
-        _client = httpx.AsyncClient(timeout=httpx.Timeout(SLOW_CALL_TIMEOUT_S, connect=3.0))
+        _client = httpx.AsyncClient(timeout=httpx.Timeout(max(SLOW_CALL_TIMEOUT_S, OR_CALL_TIMEOUT_S), connect=3.0))
     return _client
 
 
@@ -191,7 +219,59 @@ def _normalize(r, text=None):
     return {"when": when, "decision": dec, "reason": reason, "freeze": freeze, "stop": stop}
 
 
+def _parse(text, items):
+    text = text.strip()
+    if text.startswith("```"):
+        text = text.strip("`")
+        if text.startswith("json"):
+            text = text[4:]
+    out = json.loads(text)
+    rules = out["rules"] if isinstance(out, dict) else out
+    by_key = {}
+    for r in rules:
+        by_key[r.get("key")] = r
+    result = {}
+    for it in items:
+        r = by_key.get(it["key"])
+        if r is None:
+            raise CompileError(f"missing rule {it['key']}")
+        result[it["text"]] = _normalize(r, it["text"])
+    return result
+
+
+async def _call_openrouter(model, items, key):
+    user = json.dumps({"rules": items}, ensure_ascii=False)
+    payload = {"model": model, "temperature": 0, "response_format": {"type": "json_object"},
+               "messages": [{"role": "system", "content": SYSTEM_PROMPT},
+                            {"role": "user", "content": user}]}
+    call_id = f"{model}#or{OR_KEYS.index(key) + 1 if key in OR_KEYS else 0}"
+    log.info("AI-IN %s %s", call_id, user)
+    t0 = time.monotonic()
+    resp = await _get_client().post("https://openrouter.ai/api/v1/chat/completions", json=payload,
+                                    headers={"Authorization": f"Bearer {key}", "X-Title": "night-watch"})
+    ms = (time.monotonic() - t0) * 1000
+    body = resp.text
+    if resp.status_code in (402, 404, 429):
+        out_s = 3600 if (resp.status_code != 429 or "per-day" in body or "per day" in body) else 60
+        _dead[(model, key)] = time.monotonic() + out_s
+        log.warning("QUOTA %s out for %ds", call_id, out_s)
+    if resp.status_code != 200:
+        log.warning("AI-ERR %s ms=%.0f HTTP %d %s", call_id, ms, resp.status_code, body[:300].replace("\n", " "))
+        raise CompileError(f"{model} HTTP {resp.status_code}: {body[:300]}")
+    data = resp.json()
+    if data.get("error") or not data.get("choices"):
+        log.warning("AI-ERR %s ms=%.0f %s", call_id, ms, json.dumps(data.get("error"))[:300])
+        raise CompileError(f"{model} error: {json.dumps(data.get('error'))[:300]}")
+    text = data["choices"][0]["message"].get("content") or ""
+    usage = data.get("usage") or {}
+    log.info("AI-OUT %s ms=%.0f tokens_in=%s tokens_out=%s raw=%s", call_id, ms,
+             usage.get("prompt_tokens"), usage.get("completion_tokens"), text.replace("\n", " "))
+    return _parse(text, items)
+
+
 async def _call_model(model, items, key=None):
+    if "/" in model:
+        return await _call_openrouter(model, items, key or (OR_KEYS[0] if OR_KEYS else ""))
     key = key or _next_key()
     if not key:
         raise CompileError("GEMINI_API_KEY not set")
@@ -231,30 +311,15 @@ async def _call_model(model, items, key=None):
     log.info("AI-OUT %s ms=%.0f tokens_in=%s tokens_out=%s raw=%s", call_id, ms,
              usage.get("promptTokenCount"), usage.get("candidatesTokenCount"),
              text.replace("\n", " "))
-    if text.startswith("```"):
-        text = text.strip("`")
-        if text.startswith("json"):
-            text = text[4:]
-    out = json.loads(text)
-    rules = out["rules"] if isinstance(out, dict) else out
-    by_key = {}
-    for r in rules:
-        by_key[r.get("key")] = r
-    result = {}
-    for it in items:
-        r = by_key.get(it["key"])
-        if r is None:
-            raise CompileError(f"missing rule {it['key']}")
-        result[it["text"]] = _normalize(r, it["text"])
-    return result
+    return _parse(text, items)
 
 
 async def _compile_texts(texts, budget=None):
     """Hedged, retried requests for one chunk; the first valid answer wins.
     A new attempt starts every HEDGE_S seconds while one is slow, and soon after one fails
     (at once in the first FAST_PHASE_S seconds, then with backoff). Models and keys rotate."""
-    if not API_KEY or not API_KEYS:
-        raise CompileError("GEMINI_API_KEY not set")
+    if not (API_KEY and API_KEYS) and not OR_KEYS:
+        raise CompileError("no GEMINI_API_KEYS or OPENROUTER_API_KEY set")
     items = [{"key": f"r{i}", "text": t} for i, t in enumerate(texts)]
     loop = asyncio.get_running_loop()
     start = loop.time()
@@ -266,13 +331,16 @@ async def _compile_texts(texts, budget=None):
 
     def launch():
         nonlocal n
-        pick = _pick()
+        # After BACKUP_AFTER_FAILS failures, every other attempt goes to the backup provider.
+        pick = _pick(prefer_backup=fails >= BACKUP_AFTER_FAILS and n % 2 == 1)
         if pick is None:
             return False
         model, key = pick
         n += 1
         now = loop.time()
         cap = CALL_TIMEOUT_S if now - start < FAST_PHASE_S else SLOW_CALL_TIMEOUT_S
+        if "/" in model:
+            cap = OR_CALL_TIMEOUT_S
         t = asyncio.ensure_future(asyncio.wait_for(_call_model(model, items, key), min(cap, deadline - now)))
         t.model = model
         running.add(t)
