@@ -41,7 +41,7 @@ Design choices where the statement leaves room:
   fires, every missing seq below the lowest waiting event is given up (late copies → `409 STALE_SEQ`).
 * **Duplicates** are compared on the whole payload except `received_at`.
 * State is in memory, so the service runs as **one process with one worker** on an always-on host.
-* **Slow compiles never cost the ruleset.** A `SESSION_START` / `RULES_UPDATE` waits up to 7.2 s of its
+* **Slow compiles never cost the ruleset.** A `SESSION_START` / `RULES_UPDATE` waits up to 6.8 s of its
   8-second limit for Gemini. If the rules are still compiling then, it answers the ACK and compiling goes on
   in the background (retries with backoff, up to 150 s). The next event that reaches the rule engine waits,
   inside its own 8 seconds, for the rules; if they are still not ready it uses the rules compiled so far.

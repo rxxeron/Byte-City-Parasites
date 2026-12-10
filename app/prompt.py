@@ -51,6 +51,13 @@ HOW THE DESK SPEAKS (conventions, always followed):
   "as a dormant reactivation"=DORMANT_REACTIVATION, "with no fraud reason"=NONE.
   "and freeze the account" -> freeze true (otherwise false). "don't check any further rules" -> stop true;
   "keep checking the rest" -> stop false.
+- LOOKALIKE FEATURES differ only in window and in whether THIS event counts. "earlier ..." with no "including/counting
+  this one/this event" = this event does NOT count; "including this event"/"counting this one"/"this one included" = it counts.
+  Different sending accounts to the same payee account: 60 minutes, earlier only -> f.payers_60m; 60 minutes, including
+  this one -> f.senders_to_cp_60m; 30 minutes including this one -> f.cp_senders_30m; 15 minutes including this one ->
+  f.senders_15m. Outgoing sum in 30 minutes: earlier only -> f.out_sum_30m; including this one -> f.out_sum_30m_inc.
+  Largest card amount: 30 minutes earlier only -> f.card_max_30m; 120 minutes including this one -> f.card_max_120m.
+  Check BOTH the window and the counting words before choosing; if no feature fits both, the fact is undefined.
 - If the text mentions something the keyword table below does NOT define (a risk score, a window not listed, e.g.
   failed logins in 40 minutes, a count that no feature defines), still emit a leaf with an invented fact name starting
   with "undefined." (e.g. "undefined.risk_score", or the would-be name like "f.failed_logins_40m"). Never substitute a

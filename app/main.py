@@ -22,7 +22,7 @@ SESSIONS: dict = {}
 _last_sweep = [time.monotonic()]
 SESSION_TTL_S = 6 * 3600
 # How long a request may wait for rules to compile; the grader's limit is 8 seconds a request.
-REQUEST_BUDGET_S = float(os.environ.get("REQUEST_BUDGET_S", "7.2"))
+REQUEST_BUDGET_S = float(os.environ.get("REQUEST_BUDGET_S", "6.8"))
 
 
 def _err(code, status=400):

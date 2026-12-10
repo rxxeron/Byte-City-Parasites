@@ -6,6 +6,13 @@ import time
 from app import compiler
 
 CASES = [
+    ("Hold it for the analysts as mule activity and keep checking the rest if either the number of different sender "
+     "accounts among earlier transfers to the same payee account in the 60 minutes before this event is 2 or more, or "
+     "the number of different sender accounts among transfers to the same payee account in the 60 minutes before this "
+     "event, including this event, is 4 or more.",
+     {"when": {"any": [{"fact": "f.payers_60m", "op": "gte", "value": 2},
+                       {"fact": "f.senders_to_cp_60m", "op": "gte", "value": 4}]},
+      "decision": "HOLD", "reason": "MULE_ACTIVITY", "freeze": False, "stop": False}),
     ("If both it is not the case that either (both it is not the case that the transfer was sent by RTGS and the "
      "amount is less than 10000 Taka) or the customer is a student, and it is a transfer to a payee this customer "
      "has never paid before, then decline it as mule activity, and don't check any further rules.",
