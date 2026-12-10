@@ -5,13 +5,14 @@ same text share one in-flight request. All uncached texts of a ruleset go in one
 """
 import asyncio
 import json
+import re
 import logging
 import os
 
 import httpx
 
 from .engine import OPS
-from .keywords import DECISIONS, REASONS
+from .keywords import BUILTIN_FACTS, DECISIONS, EVENT_FIELDS, FEATURES, REASONS
 from .prompt import SYSTEM_PROMPT
 
 log = logging.getLogger("nightwatch.compiler")
@@ -30,12 +31,27 @@ def _load_dotenv():
 
 _load_dotenv()
 
-API_KEY = os.environ.get("GEMINI_API_KEY", "")
+API_KEYS = [k.strip() for k in (os.environ.get("GEMINI_API_KEYS", "") + ","
+                                 + os.environ.get("GEMINI_API_KEY", "")).split(",") if k.strip()]
+API_KEY = API_KEYS[0] if API_KEYS else ""  # kept for tests that blank it
 MODELS = [m.strip() for m in os.environ.get(
-    "GEMINI_MODELS", "gemini-2.5-flash,gemini-2.5-flash-lite").split(",") if m.strip()]
+    "GEMINI_MODELS", "gemini-3.5-flash-lite,gemini-3.5-flash").split(",") if m.strip()]
 THINKING_BUDGET = int(os.environ.get("GEMINI_THINKING_BUDGET", "512"))
-CALL_TIMEOUT_S = float(os.environ.get("COMPILE_CALL_TIMEOUT_S", "5.5"))
-TOTAL_BUDGET_S = float(os.environ.get("COMPILE_TOTAL_BUDGET_S", "7.0"))
+THINKING_LEVEL = os.environ.get("GEMINI_THINKING_LEVEL", "low")
+_key_turn = [0]
+
+
+def _next_key():
+    if not API_KEY or not API_KEYS:
+        return ""
+    k = API_KEYS[_key_turn[0] % len(API_KEYS)]
+    _key_turn[0] += 1
+    return k
+CALL_TIMEOUT_S = float(os.environ.get("COMPILE_CALL_TIMEOUT_S", "6.2"))
+TOTAL_BUDGET_S = float(os.environ.get("COMPILE_TOTAL_BUDGET_S", "6.3"))
+HEDGE_S = float(os.environ.get("COMPILE_HEDGE_S", "2.5"))
+MAX_ATTEMPTS = int(os.environ.get("COMPILE_MAX_ATTEMPTS", "4"))
+CHUNK = max(1, int(os.environ.get("COMPILE_CHUNK", "2")))
 
 _cache: dict = {}  # text -> compiled body {"when","decision","reason","freeze","stop"}
 _inflight: dict = {}  # text -> Future
@@ -71,7 +87,57 @@ def _valid_cond(c, depth=0):
     return False
 
 
-def _normalize(r):
+_QUOTED = re.compile(r'"[^"]*"|\u201c[^\u201d]*\u201d')
+_REASON_PHRASES = {
+    "ACCOUNT_TAKEOVER": "account takeover", "MULE_ACTIVITY": "mule activity",
+    "SOCIAL_ENGINEERING_SCAM": "social engineering scam", "CARD_TESTING": "card testing",
+    "DORMANT_REACTIVATION": "dormant reactivation", "NONE": "no fraud reason",
+}
+_DECISION_RE = {
+    "APPROVE": re.compile(r"\bapprove(s|d)?\b"), "HOLD": re.compile(r"\bhold\b"),
+    "DECLINE": re.compile(r"\bdecline\b"),
+}
+
+
+def outcome_from_text(text):
+    """The desk always says the outcome with fixed words (Rule Language 1.7).
+    Returns the parts that are unambiguous in the text (quoted values removed)."""
+    t = _QUOTED.sub(" ", text or "").lower().replace("\u2019", "'")
+    found = {}
+    decs = [d for d, rx in _DECISION_RE.items() if rx.search(t)]
+    if len(decs) == 1:
+        found["decision"] = decs[0]
+    reasons = [r for r, ph in _REASON_PHRASES.items() if ph in t]
+    if len(reasons) == 1:
+        found["reason"] = reasons[0]
+    found["freeze"] = "freeze" in t
+    stop = "further rules" in t
+    cont = "keep checking" in t
+    if stop != cont:
+        found["stop"] = stop
+    return found
+
+
+def _fix_facts(c):
+    if not isinstance(c, dict):
+        return c
+    for k in ("all", "any"):
+        if k in c and isinstance(c[k], list):
+            c[k] = [_fix_facts(x) for x in c[k]]
+            return c
+    if "not" in c:
+        c["not"] = _fix_facts(c["not"])
+        return c
+    f = c.get("fact")
+    if isinstance(f, str) and f not in EVENT_FIELDS and f not in BUILTIN_FACTS and f not in FEATURES:
+        if "event." + f in EVENT_FIELDS:
+            c["fact"] = "event." + f
+    if c.get("op") == "is_missing":
+        c.setdefault("value", None)
+    return c
+
+
+def _normalize(r, text=None):
     """Validate one compiled rule from the model; return body dict or raise."""
     if not isinstance(r, dict):
         raise CompileError("rule not object")
@@ -79,31 +145,43 @@ def _normalize(r):
     then = r.get("then") or {}
     if not _valid_cond(when):
         raise CompileError(f"bad condition: {json.dumps(when)[:200]}")
+    when = _fix_facts(when)
     dec = then.get("decision")
     reason = then.get("reason")
+    freeze = then.get("freeze", False)
+    stop = r.get("stop")
+    if text is not None:
+        o = outcome_from_text(text)
+        dec = o.get("decision", dec)
+        reason = o.get("reason", reason)
+        freeze = o.get("freeze", freeze)
+        stop = o.get("stop", stop)
     if dec not in DECISIONS or reason not in REASONS:
         raise CompileError(f"bad outcome {dec} {reason}")
-    freeze = bool(then.get("freeze", False)) and dec == "DECLINE"
-    stop = r.get("stop")
+    freeze = bool(freeze) and dec == "DECLINE"
     if not isinstance(stop, bool):
         raise CompileError("bad stop")
     return {"when": when, "decision": dec, "reason": reason, "freeze": freeze, "stop": stop}
 
 
 async def _call_model(model, items):
-    if not API_KEY:
+    key = _next_key()
+    if not key:
         raise CompileError("GEMINI_API_KEY not set")
     user = json.dumps({"rules": items}, ensure_ascii=False)
     gen = {"temperature": 0, "responseMimeType": "application/json"}
-    if "2.5" in model and THINKING_BUDGET >= 0:
-        gen["thinkingConfig"] = {"thinkingBudget": THINKING_BUDGET}
+    if "2.5" in model:
+        if THINKING_BUDGET >= 0:
+            gen["thinkingConfig"] = {"thinkingBudget": THINKING_BUDGET}
+    elif THINKING_LEVEL:
+        gen["thinkingConfig"] = {"thinkingLevel": THINKING_LEVEL}
     payload = {
         "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
         "contents": [{"role": "user", "parts": [{"text": user}]}],
         "generationConfig": gen,
     }
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    resp = await _get_client().post(url, json=payload, headers={"x-goog-api-key": API_KEY})
+    resp = await _get_client().post(url, json=payload, headers={"x-goog-api-key": key})
     if resp.status_code != 200:
         raise CompileError(f"{model} HTTP {resp.status_code}: {resp.text[:300]}")
     data = resp.json()
@@ -124,24 +202,52 @@ async def _call_model(model, items):
         r = by_key.get(it["key"])
         if r is None:
             raise CompileError(f"missing rule {it['key']}")
-        result[it["text"]] = _normalize(r)
+        result[it["text"]] = _normalize(r, it["text"])
     return result
 
 
 async def _compile_texts(texts):
+    """Hedged requests: a new attempt starts when one fails or every HEDGE_S seconds;
+    the first valid answer wins. Models alternate; keys rotate on every call."""
     items = [{"key": f"r{i}", "text": t} for i, t in enumerate(texts)]
-    last = None
     loop = asyncio.get_running_loop()
-    start = loop.time()
-    for attempt, model in enumerate(MODELS + MODELS[:1]):
-        left = TOTAL_BUDGET_S - (loop.time() - start)
-        if left <= 0.3:
-            break
-        try:
-            return await asyncio.wait_for(_call_model(model, items), min(CALL_TIMEOUT_S, left))
-        except Exception as e:  # noqa: BLE001
-            last = e
-            log.warning("compile attempt %d with %s failed: %r", attempt, model, e)
+    deadline = loop.time() + TOTAL_BUDGET_S
+    running: set = set()
+    last = None
+    n = 0
+
+    def launch():
+        nonlocal n
+        model = MODELS[n % len(MODELS)]
+        n += 1
+        left = deadline - loop.time()
+        t = asyncio.ensure_future(asyncio.wait_for(_call_model(model, items), min(CALL_TIMEOUT_S, left)))
+        t.model = model
+        running.add(t)
+
+    try:
+        launch()
+        while running:
+            left = deadline - loop.time()
+            if left <= 0:
+                break
+            done, _ = await asyncio.wait(running, timeout=min(HEDGE_S, left),
+                                         return_when=asyncio.FIRST_COMPLETED)
+            for t in done:
+                running.discard(t)
+                try:
+                    return t.result()
+                except Exception as e:  # noqa: BLE001
+                    last = e
+                    log.warning("compile with %s failed: %r", t.model, e)
+            can_launch = n < MAX_ATTEMPTS and deadline - loop.time() > 1.0
+            if can_launch:
+                launch()  # hedge (slow) or replace (failed)
+            if not running and not can_launch:
+                break
+    finally:
+        for t in running:
+            t.cancel()
     raise CompileError(f"all attempts failed: {last!r}")
 
 
@@ -160,7 +266,10 @@ async def compile_texts(texts):
         futs = {t: loop.create_future() for t in todo}
         _inflight.update(futs)
         try:
-            got = await _compile_texts(todo)
+            chunks = [todo[i:i + CHUNK] for i in range(0, len(todo), CHUNK)]
+            got = {}
+            for part in await asyncio.gather(*(_compile_texts(c) for c in chunks)):
+                got.update(part)
             for t in todo:
                 _cache[t] = got[t]
                 result[t] = got[t]
