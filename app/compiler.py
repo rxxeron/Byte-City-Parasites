@@ -36,10 +36,29 @@ API_KEYS = [k.strip() for k in (os.environ.get("GEMINI_API_KEYS", "") + ","
                                  + os.environ.get("GEMINI_API_KEY", "")).split(",") if k.strip()]
 API_KEY = API_KEYS[0] if API_KEYS else ""  # kept for tests that blank it
 MODELS = [m.strip() for m in os.environ.get(
-    "GEMINI_MODELS", "gemini-3.5-flash-lite,gemini-3.5-flash").split(",") if m.strip()]
+    "GEMINI_MODELS",
+    "gemini-3-flash-preview,gemini-3.5-flash-lite,gemini-flash-lite-latest,gemini-3.5-flash,gemini-3.6-flash").split(",") if m.strip()]
 THINKING_BUDGET = int(os.environ.get("GEMINI_THINKING_BUDGET", "512"))
 THINKING_LEVEL = os.environ.get("GEMINI_THINKING_LEVEL", "low")
 _key_turn = [0]
+_model_turn = [0]
+# (model, key) -> time.monotonic() until which it is out of quota (free tier: requests per day)
+_dead: dict = {}
+
+
+def _pick():
+    """Next (model, key) for an attempt: models in turn, skipping pairs that are out of quota.
+    None if every pair is out."""
+    now = time.monotonic()
+    for i in range(len(MODELS)):
+        model = MODELS[(_model_turn[0] + i) % len(MODELS)]
+        keys = [k for k in API_KEYS if _dead.get((model, k), 0) <= now]
+        if keys:
+            _model_turn[0] += i + 1
+            k = keys[_key_turn[0] % len(keys)]
+            _key_turn[0] += 1
+            return model, k
+    return None
 
 
 def _next_key():
@@ -49,10 +68,15 @@ def _next_key():
     _key_turn[0] += 1
     return k
 CALL_TIMEOUT_S = float(os.environ.get("COMPILE_CALL_TIMEOUT_S", "6.2"))
-TOTAL_BUDGET_S = float(os.environ.get("COMPILE_TOTAL_BUDGET_S", "6.3"))
-HEDGE_S = float(os.environ.get("COMPILE_HEDGE_S", "2.5"))
-MAX_ATTEMPTS = int(os.environ.get("COMPILE_MAX_ATTEMPTS", "4"))
-CHUNK = max(1, int(os.environ.get("COMPILE_CHUNK", "2")))
+SLOW_CALL_TIMEOUT_S = float(os.environ.get("COMPILE_SLOW_CALL_TIMEOUT_S", "15"))
+# Default budget for one compile. A ruleset keeps compiling in the background after its
+# request has answered, so this is far longer than one request's 8 seconds.
+TOTAL_BUDGET_S = float(os.environ.get("COMPILE_TOTAL_BUDGET_S", "150"))
+FAST_PHASE_S = float(os.environ.get("COMPILE_FAST_PHASE_S", "7.5"))  # retry at once inside this
+HEDGE_S = float(os.environ.get("COMPILE_HEDGE_S", "3.5"))
+MAX_ATTEMPTS = int(os.environ.get("COMPILE_MAX_ATTEMPTS", "30"))
+MAX_RUNNING = int(os.environ.get("COMPILE_MAX_RUNNING", "3"))
+CHUNK = max(1, int(os.environ.get("COMPILE_CHUNK", "4")))
 
 _cache: dict = {}  # text -> compiled body {"when","decision","reason","freeze","stop"}
 _inflight: dict = {}  # text -> Future
@@ -62,7 +86,7 @@ _client: httpx.AsyncClient | None = None
 def _get_client():
     global _client
     if _client is None:
-        _client = httpx.AsyncClient(timeout=httpx.Timeout(CALL_TIMEOUT_S, connect=3.0))
+        _client = httpx.AsyncClient(timeout=httpx.Timeout(SLOW_CALL_TIMEOUT_S, connect=3.0))
     return _client
 
 
@@ -165,8 +189,8 @@ def _normalize(r, text=None):
     return {"when": when, "decision": dec, "reason": reason, "freeze": freeze, "stop": stop}
 
 
-async def _call_model(model, items):
-    key = _next_key()
+async def _call_model(model, items, key=None):
+    key = key or _next_key()
     if not key:
         raise CompileError("GEMINI_API_KEY not set")
     user = json.dumps({"rules": items}, ensure_ascii=False)
@@ -188,6 +212,11 @@ async def _call_model(model, items):
     t0 = time.monotonic()
     resp = await _get_client().post(url, json=payload, headers={"x-goog-api-key": key})
     ms = (time.monotonic() - t0) * 1000
+    if resp.status_code in (404, 429):
+        m = re.search(r'"retryDelay":\s*"(\d+)', resp.text)
+        out_s = 86400 if resp.status_code == 404 else (int(m.group(1)) if m else 60)
+        _dead[(model, key)] = time.monotonic() + max(5, out_s)
+        log.warning("QUOTA %s out for %ds", call_id, out_s)
     if resp.status_code != 200:
         log.warning("AI-ERR %s ms=%.0f HTTP %d %s", call_id, ms, resp.status_code,
                     resp.text[:300].replace("\n", " "))
@@ -218,53 +247,77 @@ async def _call_model(model, items):
     return result
 
 
-async def _compile_texts(texts):
-    """Hedged requests: a new attempt starts when one fails or every HEDGE_S seconds;
-    the first valid answer wins. Models alternate; keys rotate on every call."""
+async def _compile_texts(texts, budget=None):
+    """Hedged, retried requests for one chunk; the first valid answer wins.
+    A new attempt starts every HEDGE_S seconds while one is slow, and soon after one fails
+    (at once in the first FAST_PHASE_S seconds, then with backoff). Models and keys rotate."""
+    if not API_KEY or not API_KEYS:
+        raise CompileError("GEMINI_API_KEY not set")
     items = [{"key": f"r{i}", "text": t} for i, t in enumerate(texts)]
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + TOTAL_BUDGET_S
+    start = loop.time()
+    deadline = start + (TOTAL_BUDGET_S if budget is None else budget)
     running: set = set()
     last = None
-    n = 0
+    n = fails = 0
+    next_launch = start
 
     def launch():
         nonlocal n
-        model = MODELS[n % len(MODELS)]
+        pick = _pick()
+        if pick is None:
+            return False
+        model, key = pick
         n += 1
-        left = deadline - loop.time()
-        t = asyncio.ensure_future(asyncio.wait_for(_call_model(model, items), min(CALL_TIMEOUT_S, left)))
+        now = loop.time()
+        cap = CALL_TIMEOUT_S if now - start < FAST_PHASE_S else SLOW_CALL_TIMEOUT_S
+        t = asyncio.ensure_future(asyncio.wait_for(_call_model(model, items, key), min(cap, deadline - now)))
         t.model = model
         running.add(t)
+        return True
 
     try:
-        launch()
-        while running:
-            left = deadline - loop.time()
-            if left <= 0:
+        while True:
+            now = loop.time()
+            if now >= deadline:
                 break
-            done, _ = await asyncio.wait(running, timeout=min(HEDGE_S, left),
-                                         return_when=asyncio.FIRST_COMPLETED)
+            can = len(running) < MAX_RUNNING and n < MAX_ATTEMPTS and deadline - now > 1.0
+            if can and now >= next_launch:
+                if launch():
+                    next_launch = now + HEDGE_S
+                elif not running:
+                    raise CompileError(f"every model is out of quota; last: {last!r}")
+                else:
+                    next_launch = now + HEDGE_S
+                can = len(running) < MAX_RUNNING and n < MAX_ATTEMPTS
+            if not running and not can:
+                break
+            wake = min(next_launch if can else deadline, deadline)
+            timeout = max(0.05, wake - loop.time())
+            if not running:
+                await asyncio.sleep(timeout)
+                continue
+            done, _ = await asyncio.wait(running, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
             for t in done:
                 running.discard(t)
                 try:
                     return t.result()
                 except Exception as e:  # noqa: BLE001
                     last = e
-                    log.warning("compile with %s failed: %r", t.model, e)
-            can_launch = n < MAX_ATTEMPTS and deadline - loop.time() > 1.0
-            if can_launch:
-                launch()  # hedge (slow) or replace (failed)
-            if not running and not can_launch:
-                break
+                    fails += 1
+                    log.warning("compile with %s failed (%d): %r", t.model, fails, e)
+                    elapsed = loop.time() - start
+                    delay = 0.15 if elapsed < FAST_PHASE_S else min(8.0, 2.0 ** max(0, fails - 5))
+                    next_launch = min(next_launch, loop.time() + delay)
     finally:
         for t in running:
             t.cancel()
     raise CompileError(f"all attempts failed: {last!r}")
 
 
-async def compile_texts(texts):
-    """Return {text: body} for every text, using cache and shared in-flight calls."""
+async def compile_texts(texts, budget=None):
+    """Return {text: body} for every text, using cache and shared in-flight calls.
+    Each chunk is cached as soon as it compiles, so a slow chunk never holds back the others."""
     result, todo, waits = {}, [], []
     for t in dict.fromkeys(texts):
         if t in _cache:
@@ -277,45 +330,66 @@ async def compile_texts(texts):
         loop = asyncio.get_running_loop()
         futs = {t: loop.create_future() for t in todo}
         _inflight.update(futs)
-        try:
-            chunks = [todo[i:i + CHUNK] for i in range(0, len(todo), CHUNK)]
-            got = {}
-            for part in await asyncio.gather(*(_compile_texts(c) for c in chunks)):
-                got.update(part)
-            for t in todo:
-                _cache[t] = got[t]
-                result[t] = got[t]
-                futs[t].set_result(got[t])
-        except Exception as e:
-            for f in futs.values():
-                if not f.done():
-                    f.set_exception(e)
-                    f.exception()  # mark retrieved
-            raise
-        finally:
-            for t in todo:
-                _inflight.pop(t, None)
+
+        async def run(chunk):
+            try:
+                got = await _compile_texts(chunk, budget)
+                for t in chunk:
+                    _cache[t] = got[t]
+                    if not futs[t].done():
+                        futs[t].set_result(got[t])
+            except BaseException as e:
+                for t in chunk:
+                    if not futs[t].done():
+                        futs[t].set_exception(e if isinstance(e, Exception) else CompileError(repr(e)))
+                        futs[t].exception()  # mark retrieved
+                raise
+            finally:
+                for t in chunk:
+                    _inflight.pop(t, None)
+
+        chunks = [todo[i:i + CHUNK] for i in range(0, len(todo), CHUNK)]
+        await asyncio.gather(*(run(c) for c in chunks))
+        for t in todo:
+            result[t] = _cache[t]
     for t, f in waits:
         result[t] = await f
     return result
 
 
-async def compile_ruleset(rules_json):
+def _assemble(rules_json, bodies):
+    rules = rules_json.get("rules") or []
+    enabled = [r for r in rules if isinstance(r, dict) and r.get("enabled") is True]
+    out = []
+    for r in enabled:
+        b = bodies.get(r.get("text", ""))
+        if b is not None:
+            out.append({"id": r["id"], "priority": r.get("priority", 0), **b})
+    out.sort(key=lambda r: (r["priority"], r["id"]))
+    return out
+
+
+def compiled_so_far(rules_json):
+    """The enabled rules of a ruleset whose text has compiled already (for a ruleset
+    still compiling when an event needs it); the others are left out."""
+    return _assemble(rules_json, _cache)
+
+
+async def compile_ruleset(rules_json, budget=None):
     """Return the enabled compiled rules sorted by (priority, id), or None on failure."""
     rules = rules_json.get("rules") or []
     enabled = [r for r in rules if isinstance(r, dict) and r.get("enabled") is True]
     texts = [r.get("text", "") for r in enabled]
+    t0 = time.monotonic()
     try:
-        bodies = await compile_texts(texts) if texts else {}
+        bodies = await compile_texts(texts, budget) if texts else {}
     except Exception as e:  # noqa: BLE001
         log.error("ruleset %s failed to compile: %r", rules_json.get("version"), e)
         return None
-    out = []
-    for r in enabled:
-        b = bodies[r.get("text", "")]
-        out.append({"id": r["id"], "priority": r.get("priority", 0), **b})
-    out.sort(key=lambda r: (r["priority"], r["id"]))
+    out = _assemble(rules_json, bodies)
     texts_by_id = {r["id"]: r.get("text", "") for r in enabled}
+    log.info("RULESET %s compiled %d rules in %.1fs", rules_json.get("version"), len(out),
+             time.monotonic() - t0)
     for r in out:
         log.info("RULE %s/%s text=%s => %s", rules_json.get("version"), r["id"],
                  json.dumps(texts_by_id.get(r["id"], ""), ensure_ascii=False),

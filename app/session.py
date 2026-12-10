@@ -1,15 +1,18 @@
 """Per-night state, ordering, idempotency and the decision pipeline."""
 import asyncio
 import json
+import logging
 import time
 from datetime import datetime
 
+from .compiler import compiled_so_far
 from .engine import MISSING, collect_facts, evaluate
 from .facts import FactContext
 from .keywords import MONEY_IN_TYPES, MONEY_OUT_TYPES, is_reportable_fact
 
 ACK = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []}
 SEVERITY = {"APPROVE": 0, "HOLD": 1, "DECLINE": 2}
+log = logging.getLogger("nightwatch.session")
 
 
 def epoch(ts: str) -> int:
@@ -46,6 +49,8 @@ class Session:
         self.holds_per_hour = {}
         self.confirmed_fraud = set()
         self.ruleset = None  # Ruleset or None (no rules -> default)
+        # A ruleset still compiling after its request answered: (task, rules_json, default, start)
+        self.job = None
         self.default = {"decision": "APPROVE", "reason": "NONE"}
         self.history = []  # (event, epoch) in seq order
         self.stored = {}  # seq -> (canonical, status, body)
@@ -57,33 +62,43 @@ class Session:
         self.last_touch = time.monotonic()
 
     # ---------------------------------------------------------------- pipeline
-    def process(self, ev, compiled=None):
-        """Process one in-order event. Returns (status, body)."""
+    def process(self, ev, compiled=None, job=None, rules=None):
+        """Process one in-order event. Returns (status, body).
+        job: the compile task of this SESSION_START / RULES_UPDATE when it is still running.
+        rules: the Ruleset a money-out event uses (see settle_rules); default self.ruleset."""
         t = ev["type"]
         status, body = 200, None
         if t == "SESSION_START":
-            status, body = self._apply_ruleset(ev["config"]["rules"], compiled, start=True)
+            status, body = self._apply_ruleset(ev["config"]["rules"], compiled, start=True, job=job)
         elif t == "RULES_UPDATE":
-            status, body = self._apply_ruleset(ev["rules"], compiled, start=False)
+            status, body = self._apply_ruleset(ev["rules"], compiled, start=False, job=job)
         elif t == "ANALYST_VERDICT":
             self._verdict(ev)
             body = dict(ACK)
         elif t in MONEY_IN_TYPES:
             body = self._money_in(ev)
         elif t in MONEY_OUT_TYPES:
-            body = self._money_out(ev)
+            body = self._money_out(ev, self.ruleset if rules is None else rules)
         else:
             body = dict(ACK)
         self.history.append((ev, epoch(ev["ts"])))
         self.events[ev["seq"]] = ev
         return status, body
 
-    def _apply_ruleset(self, rules_json, compiled, start):
+    def _apply_ruleset(self, rules_json, compiled, start, job=None):
         if isinstance(rules_json, dict) and isinstance(rules_json.get("default"), dict):
             d = rules_json["default"]
             default = {"decision": d.get("decision", "APPROVE"), "reason": d.get("reason", "NONE")}
         else:
             default = {"decision": "APPROVE", "reason": "NONE"}
+        if job is not None:
+            # Still compiling: ACK now; events that need rules wait for it (settle_rules).
+            if start:
+                self.default = default
+                self.ruleset = None
+            self.job = (job, rules_json, default, start)
+            return 200, dict(ACK)
+        self.job = None
         if compiled is None:
             if start:
                 self.default = default
@@ -119,7 +134,50 @@ class Session:
             "explanation": f"APPROVE: incoming {ev['type']} of {ev['amount']} credited to {acc}.",
         }
 
-    def _money_out(self, ev):
+    async def settle_rules(self, deadline):
+        """Before an event reaches the rule engine: wait (until deadline, loop time) for a
+        ruleset that is still compiling. Returns the Ruleset this event uses, or None to
+        use self.ruleset. If it is still not done, the event uses the rules compiled so far."""
+        if self.job is None:
+            return None
+        task, rules_json, default, start = self.job
+        loop = asyncio.get_running_loop()
+        if not task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(task), max(deadline - loop.time(), 0.01))
+            except (asyncio.TimeoutError, TimeoutError):
+                pass
+            except Exception:  # noqa: BLE001
+                pass
+        if task.done():
+            self.job = None
+            compiled = None
+            if not task.cancelled() and task.exception() is None:
+                compiled = task.result()
+            if compiled is not None:
+                self.default = default
+                self.ruleset = Ruleset(default, compiled)
+                log.info("session %s: ruleset %s ready (%d rules)", self.id,
+                         rules_json.get("version"), len(compiled))
+            elif start:
+                self.ruleset = None
+                log.error("session %s: ruleset %s never compiled; default only", self.id,
+                          rules_json.get("version"))
+            else:
+                log.error("session %s: ruleset %s never compiled; previous stays", self.id,
+                          rules_json.get("version"))
+            return None
+        part = compiled_so_far(rules_json)
+        log.warning("session %s: ruleset %s still compiling; using %d compiled rules for this event",
+                    self.id, rules_json.get("version"), len(part))
+        return Ruleset(default, part)
+
+    def reaches_rules(self, ev):
+        """Whether a money-out event will get past the frozen and funds checks."""
+        acc = ev.get("account_id")
+        return acc not in self.frozen and self.available.get(acc, 0) >= ev.get("amount", 0)
+
+    def _money_out(self, ev, rs):
         acc = ev["account_id"]
         amt = ev["amount"]
         if acc in self.frozen:
@@ -138,7 +196,7 @@ class Session:
         # step 4: rule engine
         ctx = FactContext(self, ev, epoch(ev["ts"]))
         matched = []
-        rules = self.ruleset.rules if self.ruleset else []
+        rules = rs.rules if rs else []
         for r in rules:
             if evaluate(r["when"], ctx.lookup):
                 matched.append(r)
@@ -153,12 +211,13 @@ class Session:
             if len(reasons) > 1 and "NONE" in reasons:
                 reasons.remove("NONE")
         else:
-            decision = self.default["decision"]
-            reasons = [self.default["reason"]]
+            default = rs.default if rs else self.default
+            decision = default["decision"]
+            reasons = [default["reason"]]
         matched_ids = [r["id"] for r in matched]
         facts = {}
-        if self.ruleset:
-            for n in self.ruleset.fact_names:
+        if rs:
+            for n in rs.fact_names:
                 v = ctx.lookup(n)
                 facts[n] = None if v is MISSING else v
 

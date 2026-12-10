@@ -25,6 +25,13 @@ HOW THE DESK SPEAKS (conventions, always followed):
   "any of an empty list of conditions, which is never true" -> {"any":[]}.
 - Grouping: "both A and B" / "all of these" / "three things: ..." / "come together" = all; "either A or B" / "any one of these" = any.
   Plain "A, and B, and on top of both of those either C or D" = all[A, B, any[C, D]]. Nest exactly as spoken.
+- NESTING (up to 5 levels): read the grouping words like brackets. "both X and Y" = all[X, Y]; "either X or Y" = any[X, Y];
+  parentheses in the text are brackets. "it is not the case that Z" = {"not": Z} where Z is exactly the ONE item or group
+  that follows it: "it is not the case that both A and B" = not(all[A, B]); "both it is not the case that A and B" =
+  all[not(A), B]; "it is not the case that either A or B" = not(any[A, B]). The leaf inside a "not" keeps its plain
+  operator: "it is not the case that the transfer was sent by RTGS" = {"not":{"fact":"event.rail","op":"eq","value":"RTGS"}}
+  (never neq inside not, never a second not). Example: "both it is not the case that either (both it is not the case
+  that A and B) or C, and D" = all[ not(any[ all[ not(A), B ], C ]), D ].
 - Numbers are given in digits exactly; copy them as JSON integers (may be negative). "Taka"/"minutes" may follow.
 - Quoted text values ("Cash", "GROCERY", Bangla text) are JSON strings, copied EXACTLY (case, spaces, unicode).
 - Booleans: true/false. null is null. If the text names a type ("the number 1", "the string \"7000\""), use that JSON type
@@ -44,6 +51,13 @@ HOW THE DESK SPEAKS (conventions, always followed):
   "as a dormant reactivation"=DORMANT_REACTIVATION, "with no fraud reason"=NONE.
   "and freeze the account" -> freeze true (otherwise false). "don't check any further rules" -> stop true;
   "keep checking the rest" -> stop false.
+- LOOKALIKE FEATURES differ only in window and in whether THIS event counts. "earlier ..." with no "including/counting
+  this one/this event" = this event does NOT count; "including this event"/"counting this one"/"this one included" = it counts.
+  Different sending accounts to the same payee account: 60 minutes, earlier only -> f.payers_60m; 60 minutes, including
+  this one -> f.senders_to_cp_60m; 30 minutes including this one -> f.cp_senders_30m; 15 minutes including this one ->
+  f.senders_15m. Outgoing sum in 30 minutes: earlier only -> f.out_sum_30m; including this one -> f.out_sum_30m_inc.
+  Largest card amount: 30 minutes earlier only -> f.card_max_30m; 120 minutes including this one -> f.card_max_120m.
+  Check BOTH the window and the counting words before choosing; if no feature fits both, the fact is undefined.
 - If the text mentions something the keyword table below does NOT define (a risk score, a window not listed, e.g.
   failed logins in 40 minutes, a count that no feature defines), still emit a leaf with an invented fact name starting
   with "undefined." (e.g. "undefined.risk_score", or the would-be name like "f.failed_logins_40m"). Never substitute a
