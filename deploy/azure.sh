@@ -118,6 +118,12 @@ else
 fi
 rm -f "$YAML"
 
+# Keep exactly one running copy: deactivate every revision without traffic.
+LATEST=$(az containerapp show -g "$RG" -n "$APP" --query properties.latestRevisionName -o tsv)
+for REV in $(az containerapp revision list -g "$RG" -n "$APP" --query "[?properties.active].name" -o tsv); do
+  [ "$REV" = "$LATEST" ] || az containerapp revision deactivate -g "$RG" -n "$APP" --revision "$REV" -o none
+done
+
 FQDN=$(az containerapp show -g "$RG" -n "$APP" --query properties.configuration.ingress.fqdn -o tsv)
 echo "URL: https://$FQDN"
 for i in $(seq 1 40); do
